@@ -1,0 +1,264 @@
+diff --git a/hw/arm/bcm2835_peripherals.c b/hw/arm/bcm2835_peripherals.c
+index ac153a9..b8a3589 100644
+--- a/hw/arm/bcm2835_peripherals.c
++++ b/hw/arm/bcm2835_peripherals.c
+@@ -242,6 +242,11 @@ static void bcm2835_peripherals_realize(DeviceState *dev, Error **errp)
+     memory_region_add_subregion(
+         &s_base->peri_mr, GPIO_OFFSET,
+         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 0));
++    for (n = 0; n < 4; n++) {
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio), n,
++            qdev_get_gpio_in_named(DEVICE(&s_base->ic), BCM2835_IC_GPU_IRQ,
++                                   INTERRUPT_GPIO0 + n));
++    }
+ 
+     object_property_add_alias(OBJECT(s), "sd-bus", OBJECT(&s->gpio), "sd-bus");
+ }
+diff --git a/hw/gpio/bcm2835_gpio.c b/hw/gpio/bcm2835_gpio.c
+index 5a5f1df..6f63f65 100644
+--- a/hw/gpio/bcm2835_gpio.c
++++ b/hw/gpio/bcm2835_gpio.c
+@@ -144,6 +144,70 @@ static void gpclr(BCM2835GpioState *s,
+     *lev &= ~val;
+ }
+ 
++
++static uint64_t gplev(BCM2835GpioState *s)
++{
++    return ((uint64_t)s->lev1 << 32) | s->lev0;
++}
++
++static void gpio_update_irq(BCM2835GpioState *s)
++{
++    uint64_t e = ((uint64_t)s->eds[1] << 32) | s->eds[0];
++    qemu_set_irq(s->irq[0], (e & 0x000000000FFFFFFFULL) != 0);
++    qemu_set_irq(s->irq[1], (e & 0x00003FFFF0000000ULL) != 0);
++    qemu_set_irq(s->irq[2], (e & 0x003FC00000000000ULL) != 0);
++    qemu_set_irq(s->irq[3], e != 0);
++}
++
++/*
++ * Input pins take the level driven from outside, else their pull. Then the
++ * edge and level detectors of the BCM2835 latch events into GPEDS.
++ */
++static void gpio_refresh(BCM2835GpioState *s, uint64_t old)
++{
++    uint64_t lev = gplev(s);
++    for (int i = 0; i < 54; i++) {
++        uint64_t bit = 1ULL << i;
++        if (s->fsel[i] != 0) {
++            continue;
++        }
++        if (s->ext_mask & bit) {
++            lev = (lev & ~bit) | (s->ext_level & bit);
++        } else if (s->pull_up & bit) {
++            lev |= bit;
++        } else if (s->pull_down & bit) {
++            lev &= ~bit;
++        }
++    }
++    s->lev0 = (uint32_t)lev;
++    s->lev1 = (uint32_t)(lev >> 32) & 0x3fffff;
++    uint64_t rise = lev & ~old, fall = ~lev & old;
++    for (int b = 0; b < 2; b++) {
++        uint32_t r = rise >> (32 * b), f = fall >> (32 * b), l = lev >> (32 * b);
++        s->eds[b] |= (r & (s->ren[b] | s->aren[b])) | (f & (s->fen[b] | s->afen[b]))
++                   | (l & s->hen[b]) | (~l & s->len[b]);
++    }
++    s->eds[1] &= 0x3fffff;
++    gpio_update_irq(s);
++}
++
++static void gpio_drive(void *opaque, int pin, int level)
++{
++    BCM2835GpioState *s = opaque;
++    uint64_t old = gplev(s);
++    s->ext_mask |= 1ULL << pin;
++    s->ext_level = level ? s->ext_level | (1ULL << pin) : s->ext_level & ~(1ULL << pin);
++    gpio_refresh(s, old);
++}
++
++static void gpio_release(void *opaque, int pin, int level)
++{
++    BCM2835GpioState *s = opaque;
++    uint64_t old = gplev(s);
++    s->ext_mask &= ~(1ULL << pin);
++    gpio_refresh(s, old);
++}
++
+ static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
+         unsigned size)
+ {
+@@ -171,22 +235,29 @@ static uint64_t bcm2835_gpio_read(void *opaque, hwaddr offset,
+         return s->lev1;
+     case GPEDS0:
+     case GPEDS1:
++        return s->eds[(offset - GPEDS0) / 4];
+     case GPREN0:
+     case GPREN1:
++        return s->ren[(offset - GPREN0) / 4];
+     case GPFEN0:
+     case GPFEN1:
++        return s->fen[(offset - GPFEN0) / 4];
+     case GPHEN0:
+     case GPHEN1:
++        return s->hen[(offset - GPHEN0) / 4];
+     case GPLEN0:
+     case GPLEN1:
++        return s->len[(offset - GPLEN0) / 4];
+     case GPAREN0:
+     case GPAREN1:
++        return s->aren[(offset - GPAREN0) / 4];
+     case GPAFEN0:
+     case GPAFEN1:
++        return s->afen[(offset - GPAFEN0) / 4];
+     case GPPUD:
++        return s->pud;
+     case GPPUDCLK0:
+     case GPPUDCLK1:
+-        /* Not implemented */
+         return 0;
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: Bad offset %"HWADDR_PRIx"\n",
+@@ -208,44 +279,84 @@ static void bcm2835_gpio_write(void *opaque, hwaddr offset,
+     case GPFSEL2:
+     case GPFSEL3:
+     case GPFSEL4:
+-    case GPFSEL5:
++    case GPFSEL5: {
++        uint64_t old = gplev(s);
+         gpfsel_set(s, offset / 4, value);
++        gpio_refresh(s, old);
+         break;
++    }
+     case GPSET0:
+-        gpset(s, value, 0, 32, &s->lev0);
+-        break;
+     case GPSET1:
+-        gpset(s, value, 32, 22, &s->lev1);
+-        break;
+     case GPCLR0:
+-        gpclr(s, value, 0, 32, &s->lev0);
+-        break;
+-    case GPCLR1:
+-        gpclr(s, value, 32, 22, &s->lev1);
++    case GPCLR1: {
++        uint64_t old = gplev(s);
++        if (offset == GPSET0) {
++            gpset(s, value, 0, 32, &s->lev0);
++        } else if (offset == GPSET1) {
++            gpset(s, value, 32, 22, &s->lev1);
++        } else if (offset == GPCLR0) {
++            gpclr(s, value, 0, 32, &s->lev0);
++        } else {
++            gpclr(s, value, 32, 22, &s->lev1);
++        }
++        gpio_refresh(s, old);
+         break;
++    }
+     case GPLEV0:
+     case GPLEV1:
+         /* Read Only */
+         break;
+     case GPEDS0:
+     case GPEDS1:
++        s->eds[(offset - GPEDS0) / 4] &= ~(uint32_t)value;
++        gpio_refresh(s, gplev(s));
++        break;
+     case GPREN0:
+     case GPREN1:
++        s->ren[(offset - GPREN0) / 4] = value;
++        break;
+     case GPFEN0:
+     case GPFEN1:
++        s->fen[(offset - GPFEN0) / 4] = value;
++        break;
+     case GPHEN0:
+     case GPHEN1:
++        s->hen[(offset - GPHEN0) / 4] = value;
++        gpio_refresh(s, gplev(s));
++        break;
+     case GPLEN0:
+     case GPLEN1:
++        s->len[(offset - GPLEN0) / 4] = value;
++        gpio_refresh(s, gplev(s));
++        break;
+     case GPAREN0:
+     case GPAREN1:
++        s->aren[(offset - GPAREN0) / 4] = value;
++        break;
+     case GPAFEN0:
+     case GPAFEN1:
++        s->afen[(offset - GPAFEN0) / 4] = value;
++        break;
+     case GPPUD:
++        s->pud = value & 3;
++        break;
+     case GPPUDCLK0:
+-    case GPPUDCLK1:
+-        /* Not implemented */
++    case GPPUDCLK1: {
++        uint64_t clocked = (uint64_t)(uint32_t)value << (offset == GPPUDCLK1 ? 32 : 0);
++        uint64_t old = gplev(s);
++        if (!clocked) {
++            break;
++        }
++        s->pull_up &= ~clocked;
++        s->pull_down &= ~clocked;
++        if (s->pud == 2) {
++            s->pull_up |= clocked;
++        } else if (s->pud == 1) {
++            s->pull_down |= clocked;
++        }
++        gpio_refresh(s, old);
+         break;
++    }
+     default:
+         goto err_out;
+     }
+@@ -272,6 +383,16 @@ static void bcm2835_gpio_reset(DeviceState *dev)
+ 
+     s->lev0 = 0;
+     s->lev1 = 0;
++    memset(s->eds, 0, sizeof(s->eds));
++    memset(s->ren, 0, sizeof(s->ren));
++    memset(s->fen, 0, sizeof(s->fen));
++    memset(s->hen, 0, sizeof(s->hen));
++    memset(s->len, 0, sizeof(s->len));
++    memset(s->aren, 0, sizeof(s->aren));
++    memset(s->afen, 0, sizeof(s->afen));
++    s->pud = 0;
++    s->pull_up = s->pull_down = 0;
++    gpio_refresh(s, 0);
+ }
+ 
+ static const MemoryRegionOps bcm2835_gpio_ops = {
+@@ -305,6 +426,11 @@ static void bcm2835_gpio_init(Object *obj)
+             &bcm2835_gpio_ops, s, "bcm2835_gpio", 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
+     qdev_init_gpio_out(dev, s->out, 54);
++    for (int i = 0; i < 4; i++) {
++        sysbus_init_irq(sbd, &s->irq[i]);
++    }
++    qdev_init_gpio_in_named(dev, gpio_drive, "wireup-drive", 54);
++    qdev_init_gpio_in_named(dev, gpio_release, "wireup-release", 54);
+ }
+ 
+ static void bcm2835_gpio_realize(DeviceState *dev, Error **errp)
+diff --git a/include/hw/gpio/bcm2835_gpio.h b/include/hw/gpio/bcm2835_gpio.h
+index 1c53a05..e9367ce 100644
+--- a/include/hw/gpio/bcm2835_gpio.h
++++ b/include/hw/gpio/bcm2835_gpio.h
+@@ -32,6 +32,12 @@ struct BCM2835GpioState {
+     uint32_t lev0, lev1;
+     uint8_t sd_fsel;
+     qemu_irq out[54];
++
++    /* WireUp: event detection, pulls and pads driven from outside */
++    uint32_t eds[2], ren[2], fen[2], hen[2], len[2], aren[2], afen[2];
++    uint32_t pud;
++    uint64_t pull_up, pull_down, ext_mask, ext_level;
++    qemu_irq irq[4];
+ };
+ 
+ #define TYPE_BCM2835_GPIO "bcm2835_gpio"

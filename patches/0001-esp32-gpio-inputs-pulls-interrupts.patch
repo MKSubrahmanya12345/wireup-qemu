@@ -1,0 +1,373 @@
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 5e25782..bf44744 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -19,6 +19,234 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/gpio/esp32_gpio.h"
+ 
++/* ---- WireUp: classic ESP32 GPIO matrix, IO_MUX pulls, RTC IO pulls, interrupts ---- */
++
++#define W_PINS_MASK   0x000000FFEFFFFFFFULL   /* GPIO 0-39 without 20, 24, 28-31 */
++#define W_INPUT_ONLY  0x000000FC00000000ULL   /* GPIO 34-39 */
++
++/* IO_MUX register offset of each GPIO (ESP-IDF GPIO_PIN_MUX_REG_OFFSET), 0xFF: no pad */
++static const uint8_t w_iomux_offset[ESP_GPIO_MAX_PINS] = {
++    0x44, 0x88, 0x40, 0x84, 0x48, 0x6c, 0x60, 0x64, 0x68, 0x54,
++    0x58, 0x5c, 0x34, 0x38, 0x30, 0x3c, 0x4c, 0x50, 0x70, 0x74,
++    0x78, 0x7c, 0x80, 0x8c, 0xFF, 0x24, 0x28, 0x2c, 0xFF, 0xFF,
++    0xFF, 0xFF, 0x1c, 0x20, 0x14, 0x18, 0x04, 0x08, 0x0c, 0x10,
++};
++
++/* RTC IO pad register (offset from DR_REG_RTCIO_BASE) and pull-up bit; pull-down is the next bit */
++static bool w_rtc_pull(int pin, uint32_t *reg, int *up_bit)
++{
++    static const struct { uint8_t pin, reg, up; } pads[] = {
++        { 4, 0x94, 27 }, { 0, 0x98, 27 }, { 2, 0x9c, 27 }, { 15, 0xa0, 27 },
++        { 13, 0xa4, 27 }, { 12, 0xa8, 27 }, { 14, 0xac, 27 }, { 27, 0xb0, 27 },
++        { 25, 0x84, 27 }, { 26, 0x88, 27 }, { 33, 0x8c, 27 }, { 32, 0x8c, 22 },
++    };
++    for (int i = 0; i < ARRAY_SIZE(pads); i++) {
++        if (pads[i].pin == pin) {
++            *reg = pads[i].reg;
++            *up_bit = pads[i].up;
++            return true;
++        }
++    }
++    return false;
++}
++
++/* 1: pulled up, 0: pulled down, -1: floating */
++static int w_pull(Esp32GpioState *s, int pin)
++{
++    bool up = false, down = false;
++    uint32_t reg;
++    int bit;
++    if (w_iomux_offset[pin] != 0xFF) {
++        uint32_t mux = s->w_iomux[w_iomux_offset[pin] / 4];
++        up = mux & (1u << ESP_IOMUX_FUN_PU_BIT);
++        down = mux & (1u << ESP_IOMUX_FUN_PD_BIT);
++    }
++    if (w_rtc_pull(pin, &reg, &bit)) {
++        uint32_t pad = s->w_rtcio[reg / 4];
++        up |= (pad >> bit) & 1;
++        down |= (pad >> (bit + 1)) & 1;
++    }
++    return up ? 1 : down ? 0 : -1;
++}
++
++static uint64_t w_levels(Esp32GpioState *s)
++{
++    uint64_t level = 0;
++    uint64_t driving = s->w_enable & ~W_INPUT_ONLY;
++    for (int pin = 0; pin < ESP_GPIO_MAX_PINS; pin++) {
++        uint64_t bit = 1ULL << pin;
++        if (!(W_PINS_MASK & bit)) {
++            continue;
++        }
++        if (driving & bit) {
++            level |= s->w_out & bit;
++        } else if (s->w_ext_mask & bit) {
++            level |= s->w_ext_level & bit;
++        } else if (w_pull(s, pin) == 1) {
++            level |= bit;
++        }
++    }
++    return level;
++}
++
++/* Interrupt status bits routed to a CPU line: ena bit 0 APP int, 1 APP NMI, 2 PRO int, 3 PRO NMI, 4 SDIO */
++static uint64_t w_routed(Esp32GpioState *s, uint32_t ena_bits)
++{
++    uint64_t routed = 0;
++    for (int pin = 0; pin < ESP_GPIO_MAX_PINS; pin++) {
++        if (((s->w_pin[pin] >> 13) & 0x1f) & ena_bits) {
++            routed |= 1ULL << pin;
++        }
++    }
++    return s->w_status & routed;
++}
++
++static void w_refresh(Esp32GpioState *s)
++{
++    uint64_t old = s->w_level;
++    uint64_t now = w_levels(s);
++    for (int pin = 0; pin < ESP_GPIO_MAX_PINS; pin++) {
++        uint64_t bit = 1ULL << pin;
++        int type = (s->w_pin[pin] >> 7) & 7;
++        bool rose = (now & bit) && !(old & bit);
++        bool fell = !(now & bit) && (old & bit);
++        if (((type == 1 || type == 3) && rose) || ((type == 2 || type == 3) && fell)
++            || (type == 4 && !(now & bit)) || (type == 5 && (now & bit))) {
++            s->w_status |= bit;
++        }
++    }
++    s->w_level = now;
++    for (int pin = 0; pin < ESP_GPIO_MAX_PINS; pin++) {
++        if ((old ^ now) & (1ULL << pin)) {
++            qemu_set_irq(s->w_level_irq[pin], (now >> pin) & 1);
++        }
++    }
++    qemu_set_irq(s->irq, w_routed(s, 0x15) != 0);
++    qemu_set_irq(s->w_nmi, w_routed(s, 0x0a) != 0);
++}
++
++static void w_set64(uint64_t *reg, int shift, uint64_t mask, uint64_t value, int how)
++{
++    uint64_t bits = (value << shift) & mask;
++    if (how == 0) {
++        *reg = (*reg & ~mask) | bits;
++    } else if (how == 1) {
++        *reg |= bits;
++    } else {
++        *reg &= ~bits;
++    }
++}
++
++static uint64_t w_read(Esp32GpioState *s, hwaddr addr)
++{
++    switch (addr) {
++    case 0x04: return (uint32_t)s->w_out;
++    case 0x10: return (s->w_out >> 32) & 0xff;
++    case 0x20: return (uint32_t)s->w_enable;
++    case 0x2c: return (s->w_enable >> 32) & 0xff;
++    case 0x38: return s->strap_mode;
++    case 0x3c: return (uint32_t)s->w_level;
++    case 0x40: return (s->w_level >> 32) & 0xff;
++    case 0x44: return (uint32_t)s->w_status;
++    case 0x50: return (s->w_status >> 32) & 0xff;
++    case 0x60: return (uint32_t)w_routed(s, 0x01);
++    case 0x64: return (uint32_t)w_routed(s, 0x02);
++    case 0x68: return (uint32_t)w_routed(s, 0x04);
++    case 0x6c: return (uint32_t)w_routed(s, 0x08);
++    case 0x70: return (uint32_t)w_routed(s, 0x10);
++    case 0x74: return (w_routed(s, 0x01) >> 32) & 0xff;
++    case 0x78: return (w_routed(s, 0x02) >> 32) & 0xff;
++    case 0x7c: return (w_routed(s, 0x04) >> 32) & 0xff;
++    case 0x80: return (w_routed(s, 0x08) >> 32) & 0xff;
++    case 0x84: return (w_routed(s, 0x10) >> 32) & 0xff;
++    }
++    if (addr >= 0x88 && addr < 0x88 + 4 * ESP_GPIO_MAX_PINS) {
++        return s->w_pin[(addr - 0x88) / 4];
++    }
++    if (addr >= 0x130 && addr < 0x530) {
++        return s->w_func_in[(addr - 0x130) / 4];
++    }
++    if (addr >= 0x530 && addr < 0x530 + 4 * ESP_GPIO_MAX_PINS) {
++        return s->w_func_out[(addr - 0x530) / 4];
++    }
++    return 0;
++}
++
++static void w_write(Esp32GpioState *s, hwaddr addr, uint32_t value)
++{
++    const uint64_t low = 0xffffffffULL, high = 0xffULL << 32;
++    switch (addr) {
++    case 0x04: case 0x08: case 0x0c:
++        w_set64(&s->w_out, 0, low, value, (addr - 0x04) / 4);
++        break;
++    case 0x10: case 0x14: case 0x18:
++        w_set64(&s->w_out, 32, high, value, (addr - 0x10) / 4);
++        break;
++    case 0x20: case 0x24: case 0x28:
++        w_set64(&s->w_enable, 0, low, value, (addr - 0x20) / 4);
++        break;
++    case 0x2c: case 0x30: case 0x34:
++        w_set64(&s->w_enable, 32, high, value, (addr - 0x2c) / 4);
++        break;
++    case 0x38:
++        s->strap_mode = value;
++        break;
++    case 0x44: case 0x48: case 0x4c:
++        w_set64(&s->w_status, 0, low, value, (addr - 0x44) / 4);
++        break;
++    case 0x50: case 0x54: case 0x58:
++        w_set64(&s->w_status, 32, high, value, (addr - 0x50) / 4);
++        break;
++    default:
++        if (addr >= 0x88 && addr < 0x88 + 4 * ESP_GPIO_MAX_PINS) {
++            s->w_pin[(addr - 0x88) / 4] = value;
++        } else if (addr >= 0x130 && addr < 0x530) {
++            s->w_func_in[(addr - 0x130) / 4] = value;
++        } else if (addr >= 0x530 && addr < 0x530 + 4 * ESP_GPIO_MAX_PINS) {
++            s->w_func_out[(addr - 0x530) / 4] = value;
++        }
++        break;
++    }
++    w_refresh(s);
++}
++
++static void w_drive(void *opaque, int pin, int level)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    s->w_ext_mask |= 1ULL << pin;
++    if (level) {
++        s->w_ext_level |= 1ULL << pin;
++    } else {
++        s->w_ext_level &= ~(1ULL << pin);
++    }
++    w_refresh(s);
++}
++
++static void w_release(void *opaque, int pin, int level)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    s->w_ext_mask &= ~(1ULL << pin);
++    w_refresh(s);
++}
++
++static uint64_t esp32_rtcio_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    return s->w_rtcio[(addr & 0x3ff) / 4];
++}
++
++static void esp32_rtcio_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    s->w_rtcio[(addr & 0x3ff) / 4] = (uint32_t)value;
++    w_refresh(s);
++}
++
++static const MemoryRegionOps rtcio_ops = {
++    .read  = esp32_rtcio_read,
++    .write = esp32_rtcio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
+ 
+ 
+ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -26,6 +254,9 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+     uint64_t r = 0;
+ 
++    if (s->wireup_classic) {
++        return w_read(s, addr);
++    }
+     if (addr == s->strap_offset) {
+         r = s->strap_mode;
+     } else if (s->out_off && addr == s->out_off) {
+@@ -46,6 +277,10 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+ 
++    if (s->wireup_classic) {
++        w_write(s, addr, (uint32_t)value);
++        return;
++    }
+     if (s->out_off && addr == s->out_off) {
+         s->gpio_out = (uint32_t)value;
+     } else if (s->out_w1ts_off && addr == s->out_w1ts_off) {
+@@ -71,6 +306,9 @@ static uint64_t esp32_iomux_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+     int pin = addr / 4;
++    if (s->wireup_classic) {
++        return addr < sizeof(s->w_iomux) ? s->w_iomux[addr / 4] : 0;
++    }
+     if (pin < s->num_gpios) {
+         return s->iomux_regs[pin];
+     }
+@@ -82,6 +320,13 @@ static void esp32_iomux_write(void *opaque, hwaddr addr,
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+     int pin = addr / 4;
++    if (s->wireup_classic) {
++        if (addr < sizeof(s->w_iomux)) {
++            s->w_iomux[addr / 4] = (uint32_t)value;
++            w_refresh(s);
++        }
++        return;
++    }
+     if (pin < s->num_gpios) {
+         s->iomux_regs[pin] = (uint32_t)value;
+         if (value & (1 << ESP_IOMUX_FUN_PU_BIT)) {
+@@ -100,6 +345,16 @@ static const MemoryRegionOps iomux_ops = {
+ 
+ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ {
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    if (s->wireup_classic) {
++        s->w_out = s->w_enable = s->w_status = 0;
++        memset(s->w_pin, 0, sizeof(s->w_pin));
++        memset(s->w_func_in, 0, sizeof(s->w_func_in));
++        memset(s->w_func_out, 0, sizeof(s->w_func_out));
++        memset(s->w_iomux, 0, sizeof(s->w_iomux));
++        memset(s->w_rtcio, 0, sizeof(s->w_rtcio));
++        w_refresh(s);
++    }
+ }
+ 
+ static void esp32_gpio_realize(DeviceState *dev, Error **errp)
+@@ -124,12 +379,21 @@ static void esp32_gpio_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->iomux);
+ 
+     sysbus_init_irq(sbd, &s->irq);
++
++    memory_region_init_io(&s->rtcio, obj, &rtcio_ops, s,
++                          TYPE_ESP32_GPIO ".rtcio", 0x400);
++    sysbus_init_mmio(sbd, &s->rtcio);
++    sysbus_init_irq(sbd, &s->w_nmi);
++    qdev_init_gpio_in_named(DEVICE(obj), w_drive, "wireup-drive", ESP_GPIO_MAX_PINS);
++    qdev_init_gpio_in_named(DEVICE(obj), w_release, "wireup-release", ESP_GPIO_MAX_PINS);
++    qdev_init_gpio_out_named(DEVICE(obj), s->w_level_irq, "wireup-level", ESP_GPIO_MAX_PINS);
+ }
+ 
+ static Property esp32_gpio_properties[] = {
+     /* The strap_mode needs to be explicitly set in the instance init, thus, set
+      * the default value to 0. */
+     DEFINE_PROP_UINT32("strap_mode", Esp32GpioState, strap_mode, 0),
++    DEFINE_PROP_BOOL("wireup-classic", Esp32GpioState, wireup_classic, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index c3cf32e..aacacec 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -421,8 +421,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+                                     qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, i));
+     }
+ 
++    qdev_prop_set_bit(DEVICE(&s->gpio), "wireup-classic", true);
+     qdev_realize(DEVICE(&s->gpio), &s->periph_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->gpio, DR_REG_GPIO_BASE);
++    /* WireUp: IO_MUX and RTC IO pads belong to the GPIO model, which also raises the GPIO interrupt */
++    {
++        MemoryRegion *iomux = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 1);
++        MemoryRegion *rtcio = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 2);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_IO_MUX_BASE, iomux, 1);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_RTCIO_BASE, rtcio, 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio), 0, qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio), 1, qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_NMI_SOURCE));
++    }
+ 
+     for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+         const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 39d8733..f1c670b 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -44,6 +44,22 @@ typedef struct Esp32GpioState {
+     /* IO_MUX state */
+     uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
+     uint32_t num_gpios;
++
++    /*
++     * WireUp: the full classic ESP32 GPIO block. Off for the other chips.
++     * Input pads can be driven from outside through the "wireup-drive" and
++     * "wireup-release" GPIO inputs; "wireup-level" outputs report every pad.
++     */
++    bool wireup_classic;
++    MemoryRegion rtcio;
++    uint64_t w_out, w_enable, w_status, w_level, w_ext_mask, w_ext_level;
++    uint32_t w_pin[ESP_GPIO_MAX_PINS];
++    uint32_t w_func_in[256];
++    uint32_t w_func_out[ESP_GPIO_MAX_PINS];
++    uint32_t w_iomux[0x200 / 4];
++    uint32_t w_rtcio[0x400 / 4];
++    qemu_irq w_level_irq[ESP_GPIO_MAX_PINS];
++    qemu_irq w_nmi;
+ } Esp32GpioState;
+ 
+ typedef struct Esp32GpioClass {

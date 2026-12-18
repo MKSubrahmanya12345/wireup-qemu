@@ -1,0 +1,166 @@
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  # The Espressif QEMU release these patches apply to. Bump WIREUP_BUILD with every change to the patches.
+  ESP_QEMU_TAG: esp-develop-9.2.2-20261109
+  WIREUP_BUILD: '1'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86_64-linux-gnu
+            runs_on: ubuntu-22.04
+            container: debian:11.11
+            shell: bash -e {0}
+          - platform: aarch64-linux-gnu
+            runs_on: ubuntu-22.04-arm
+            container: debian:11.11
+            shell: bash -e {0}
+          - platform: x86_64-w64-mingw32
+            runs_on: windows-2022
+            shell: msys2 {0}
+          - platform: x86_64-apple-darwin
+            runs_on: macos-15-intel
+            shell: bash -e {0}
+          - platform: aarch64-apple-darwin
+            runs_on: macos-15
+            shell: bash -e {0}
+    runs-on: ${{ matrix.runs_on }}
+    container:
+      image: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      MSYSTEM: MINGW64
+      CHERE_INVOKING: 'yes'
+      MSYS: 'winsymlinks:native'
+    steps:
+      - name: Keep LF line endings (the patches are LF)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: espressif/qemu
+          ref: ${{ env.ESP_QEMU_TAG }}
+          path: src
+          fetch-depth: 1
+
+      - name: Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          cd src && ./.github/workflows/scripts/prerequisites-native.sh
+          apt-get install -y -q --no-install-recommends ca-certificates xz-utils patch
+
+      - name: macOS prerequisites
+        if: runner.os == 'macOS'
+        run: |
+          cd src && ./.github/workflows/scripts/prerequisites-macos.sh
+          brew install dylibbundler
+
+      - name: MSYS2 prerequisites
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            diffutils git patch
+            mingw-w64-x86_64-gcc mingw-w64-x86_64-glib2 mingw-w64-x86_64-libgcrypt mingw-w64-x86_64-libiconv
+            mingw-w64-x86_64-ninja mingw-w64-x86_64-pixman mingw-w64-x86_64-pkg-config mingw-w64-x86_64-python
+            mingw-w64-x86_64-libslirp mingw-w64-x86_64-zlib
+
+      - name: Apply the WireUp patches
+        run: |
+          cd src
+          for p in ../patches/*.patch; do echo "applying $p"; patch -p1 --forward < "$p"; done
+
+      - name: Configure
+        run: |
+          cd src
+          EXTRA=""
+          case "${{ matrix.platform }}" in
+            *-w64-mingw32) EXTRA="--static" ;;
+            *-apple-darwin)
+              sed -i '' "s/project('qemu', \['c'\],/project('qemu', ['c', 'objc'],/" meson.build
+              sed -i '' "s/common_user_inc = \[\]/common_user_inc = ['include', 'build']/" meson.build
+              EXTRA="--python=python3" ;;
+          esac
+          ./configure \
+            --bindir=bin --datadir=share/qemu --prefix=$PWD/install/qemu --with-suffix="" \
+            --target-list=xtensa-softmmu,aarch64-softmmu \
+            --with-pkgversion="wireup-${WIREUP_BUILD}-${ESP_QEMU_TAG}" \
+            --without-default-features \
+            --enable-gcrypt --enable-pixman --enable-slirp --enable-vvfat --enable-tools --enable-fdt=internal \
+            --enable-stack-protector $EXTRA \
+          || { cat build/meson-logs/meson-log.txt; false; }
+          if [ "${{ matrix.platform }}" = "x86_64-w64-mingw32" ]; then
+            MSYS_BASE=$(cygpath -w / | sed 's/\\/\//g'); MSYS_BASE=${MSYS_BASE/:/\$:}
+            sed -i -E "s|[^ ]*/mingw64/lib/libintl\.dll\.a|${MSYS_BASE}/mingw64/lib/libintl.a|g; s|[^ ]*/mingw64/lib/libiconv\.dll\.a|${MSYS_BASE}/mingw64/lib/libiconv.a|g" build/build.ninja
+          fi
+
+      - name: Build
+        run: cd src && ninja -C build install
+
+      - name: Make the tree self-contained
+        run: |
+          cd src/install/qemu
+          find share/qemu -maxdepth 1 -mindepth 1 -not -name 'esp*.bin' -exec rm -rf {} +
+          ls bin
+          case "${{ matrix.platform }}" in
+            *-linux-gnu)
+              strip bin/qemu-system-xtensa bin/qemu-system-aarch64 bin/qemu-img ;;
+            *-w64-mingw32)
+              ../../.github/workflows/scripts/bundle-win-dlls.sh bin ;;
+            *-apple-darwin)
+              dylibbundler -of -b -cd -d lib -p @executable_path/../lib/ \
+                -x bin/qemu-system-xtensa -x bin/qemu-system-aarch64 -x bin/qemu-img
+              for f in bin/* lib/*; do codesign --force -s - "$f"; done ;;
+          esac
+          ./bin/qemu-system-xtensa --version
+          ./bin/qemu-system-aarch64 --version
+          ./bin/qemu-system-aarch64 -M help | grep raspi3ap
+          ./bin/qemu-img --version
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -C src/install -cJf dist/wireup-qemu-${{ matrix.platform }}.tar.xz qemu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wireup-qemu-${{ matrix.platform }}
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.tar.xz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" *.tar.xz SHA256SUMS --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Espressif QEMU ${ESP_QEMU_TAG} with the WireUp GPIO patches in patches/. GPL-2.0; the corresponding source is that tag plus these patches."
