@@ -8,7 +8,7 @@ on:
 env:
   # The Espressif QEMU release these patches apply to. Bump WIREUP_BUILD with every change to the patches.
   ESP_QEMU_TAG: esp-develop-9.2.2-20261109
-  WIREUP_BUILD: '1'
+  WIREUP_BUILD: '2'
 
 jobs:
   build:
@@ -75,6 +75,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
+          update: true
           install: >-
             diffutils git patch
             mingw-w64-x86_64-gcc mingw-w64-x86_64-glib2 mingw-w64-x86_64-libgcrypt mingw-w64-x86_64-libiconv
@@ -117,6 +118,9 @@ jobs:
         run: |
           cd src/install/qemu
           find share/qemu -maxdepth 1 -mindepth 1 -not -name 'esp*.bin' -exec rm -rf {} +
+          # WireUp runs only these three; drop the other tools and the library build files.
+          find bin -type f ! -name 'qemu-system-xtensa*' ! -name 'qemu-system-aarch64*' ! -name 'qemu-img*' ! -name '*.dll' -delete
+          rm -rf lib include libexec var
           ls bin
           case "${{ matrix.platform }}" in
             *-linux-gnu)
@@ -126,7 +130,7 @@ jobs:
             *-apple-darwin)
               dylibbundler -of -b -cd -d lib -p @executable_path/../lib/ \
                 -x bin/qemu-system-xtensa -x bin/qemu-system-aarch64 -x bin/qemu-img
-              for f in bin/* lib/*; do codesign --force -s - "$f"; done ;;
+              for f in bin/* lib/*.dylib; do codesign --force -s - "$f"; done ;;
           esac
           ./bin/qemu-system-xtensa --version
           ./bin/qemu-system-aarch64 --version
