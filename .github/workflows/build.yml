@@ -8,7 +8,7 @@ on:
 env:
   # The Espressif QEMU release these patches apply to. Bump WIREUP_BUILD with every change to the patches.
   ESP_QEMU_TAG: esp-develop-9.2.2-20261109
-  WIREUP_BUILD: '2'
+  WIREUP_BUILD: '3'
 
 jobs:
   build:
@@ -40,7 +40,7 @@ jobs:
       run:
         shell: ${{ matrix.shell }}
     env:
-      MSYSTEM: MINGW64
+      MSYSTEM: UCRT64
       CHERE_INVOKING: 'yes'
       MSYS: 'winsymlinks:native'
     steps:
@@ -74,13 +74,12 @@ jobs:
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             diffutils git patch
-            mingw-w64-x86_64-gcc mingw-w64-x86_64-glib2 mingw-w64-x86_64-libgcrypt mingw-w64-x86_64-libiconv
-            mingw-w64-x86_64-ninja mingw-w64-x86_64-pixman mingw-w64-x86_64-pkg-config mingw-w64-x86_64-python
-            mingw-w64-x86_64-libslirp mingw-w64-x86_64-zlib
+          pacboy: >-
+            gcc:p glib2:p libgcrypt:p libiconv:p ninja:p pixman:p pkgconf:p python:p libslirp:p zlib:p
 
       - name: Apply the WireUp patches
         run: |
@@ -108,7 +107,7 @@ jobs:
           || { cat build/meson-logs/meson-log.txt; false; }
           if [ "${{ matrix.platform }}" = "x86_64-w64-mingw32" ]; then
             MSYS_BASE=$(cygpath -w / | sed 's/\\/\//g'); MSYS_BASE=${MSYS_BASE/:/\$:}
-            sed -i -E "s|[^ ]*/mingw64/lib/libintl\.dll\.a|${MSYS_BASE}/mingw64/lib/libintl.a|g; s|[^ ]*/mingw64/lib/libiconv\.dll\.a|${MSYS_BASE}/mingw64/lib/libiconv.a|g" build/build.ninja
+            sed -i -E "s|[^ ]*/ucrt64/lib/libintl\.dll\.a|${MSYS_BASE}/ucrt64/lib/libintl.a|g; s|[^ ]*/ucrt64/lib/libiconv\.dll\.a|${MSYS_BASE}/ucrt64/lib/libiconv.a|g" build/build.ninja
           fi
 
       - name: Build
@@ -126,7 +125,8 @@ jobs:
             *-linux-gnu)
               strip bin/qemu-system-xtensa bin/qemu-system-aarch64 bin/qemu-img ;;
             *-w64-mingw32)
-              ../../.github/workflows/scripts/bundle-win-dlls.sh bin ;;
+              # A static build should need no DLLs; copy any the binaries still load from UCRT64.
+              for exe in bin/*.exe; do ldd "$exe" | awk '/ucrt64/ {print $3}'; done | sort -u | while read -r dll; do cp -v "$dll" bin/; done ;;
             *-apple-darwin)
               dylibbundler -of -b -cd -d lib -p @executable_path/../lib/ \
                 -x bin/qemu-system-xtensa -x bin/qemu-system-aarch64 -x bin/qemu-img
